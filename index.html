@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Face ID 시험</title>
+<style>
+:root{color-scheme:light dark;--bg:#f9fafb;--card:#fff;--text:#191f28;--sub:#6b7684;--line:#e5e8eb;--main:#3182f6}
+@media(prefers-color-scheme:dark){:root{--bg:#17171c;--card:#202027;--text:#e4e4e5;--sub:#9e9ea4;--line:#2c2c35;--main:#4593fc}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 -apple-system,"Apple SD Gothic Neo",sans-serif}
+main{padding:24px 20px;max-width:560px;margin:auto}h1{font-size:22px;line-height:1.4;margin:0 0 8px}p{margin:0 0 16px;color:var(--sub)}
+button{width:100%;min-height:52px;margin:0 0 12px;border:0;border-radius:14px;background:var(--main);color:#fff;font-size:16px;font-weight:600}
+button.second{background:var(--card);color:var(--text);border:1px solid var(--line)}
+#out{white-space:pre-line;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+</style>
+</head>
+<body>
+<main>
+<h1>Face ID 시험</h1>
+<p id="guide"></p>
+<button id="open">Face ID로 열기</button>
+<button id="make" class="second" hidden>처음 한 번: 패스키 만들기</button>
+<div id="out" role="status">아직 누르지 않았어요.</div>
+</main>
+<script>
+"use strict";
+// Face ID(패스키 PRF)로 꺼낸 비밀에서 잠금 열쇠를 만든다. 열쇠도 비밀도 저장하지 않고 화면에 내보내지 않는다.
+const C = globalThis.crypto && crypto.subtle, EC = {name: "ECDH", namedCurve: "P-256"};
+const utf8 = s => new TextEncoder().encode(s), rnd = n => crypto.getRandomValues(new Uint8Array(n));
+const b64 = a => btoa(Array.from(new Uint8Array(a), c => String.fromCharCode(c)).join(""));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const SALT = utf8("home-view/prf/v1"), NAME = "home-view";
+
+async function makePasskey() {
+  const made = await navigator.credentials.create({publicKey: {
+    rp: {id: location.hostname, name: NAME}, user: {id: utf8(NAME), name: NAME, displayName: NAME}, challenge: rnd(32),
+    pubKeyCredParams: [{type: "public-key", alg: -7}, {type: "public-key", alg: -257}],
+    authenticatorSelection: {residentKey: "required", requireResidentKey: true, userVerification: "required"},
+    extensions: {prf: {eval: {first: SALT}}}}});
+  const ext = made.getClientExtensionResults();
+  return {id: new Uint8Array(made.rawId), prf: !!(ext.prf && (ext.prf.enabled || ext.prf.results))};
+}
+async function askFaceId(id) {
+  const got = await navigator.credentials.get({publicKey: {rpId: location.hostname, challenge: rnd(32), userVerification: "required",
+    allowCredentials: id ? [{type: "public-key", id}] : [], extensions: {prf: {eval: {first: SALT}}}}});
+  const res = got.getClientExtensionResults().prf, first = res && res.results && res.results.first;
+  if (!first) throw Object.assign(new Error("no prf"), {name: "NoPrf"});
+  return {id: new Uint8Array(got.rawId), secret: new Uint8Array(first)};
+}
+async function keyFrom(secret, info) {
+  const base = await C.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  return C.deriveKey({name: "HKDF", hash: "SHA-256", salt: SALT, info: utf8(info)}, base, {name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+}
+// 같은 열쇠인지 눈으로 맞춰 보는 여섯 글자. 이것으로 열쇠를 알아낼 수 없다.
+async function mark(secret) {
+  const h = new Uint8Array(await C.digest("SHA-256", new Uint8Array([...utf8("mark"), ...secret])));
+  return Array.from(h.slice(0, 3), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+async function roundTrip(secret) {
+  const iv = rnd(12), text = "가짜 자료";
+  const box = await C.encrypt({name: "AES-GCM", iv}, await keyFrom(secret, "test"), utf8(text));
+  return new TextDecoder().decode(await C.decrypt({name: "AES-GCM", iv}, await keyFrom(secret, "test"), box)) === text;
+}
+
+const el = id => document.getElementById(id), framed = window.top !== window.self;
+const say = (...l) => { el("out").textContent = l.join("\n"); };
+const where = framed ? "앱 안" : "새 창";
+el("guide").textContent = framed
+  ? "가짜 자료로만 시험해요. 새 창에서 패스키를 만든 뒤 여기서 열어 주세요."
+  : "가짜 자료로만 시험해요. 패스키를 한 번 만들고, 앱 안에서 열어 주세요.";
+el("make").hidden = framed;
+const WHY = {NotAllowedError: "취소했거나, 이 화면에서 Face ID가 막혀 있어요", SecurityError: "이 주소에서는 패스키를 쓸 수 없어요",
+  NotSupportedError: "이 아이폰이나 앱이 지원하지 않아요", NoPrf: "Face ID는 됐지만 잠금 열쇠를 꺼내지 못했어요"};
+async function run(step, job) {
+  for (const b of [el("open"), el("make")]) b.disabled = true;
+  say("기다리는 중이에요.");
+  try {
+    if (!globalThis.PublicKeyCredential || !navigator.credentials || !C) throw Object.assign(new Error("none"), {name: "NotSupportedError"});
+    say(...await job());
+  } catch (e) {
+    const n = String(e && e.name || e);
+    say(where + "에서 " + step + ": 안 됨", WHY[n] || "모르는 까닭이에요", "오류 이름: " + n);
+  } finally { for (const b of [el("open"), el("make")]) b.disabled = false; }
+}
+el("make").addEventListener("click", () => run("패스키 만들기", async () => {
+  const made = await makePasskey();
+  return ["새 창에서 패스키 만들기: 됨", "잠금 열쇠 기능: " + (made.prf ? "있음" : "알 수 없음"), "이제 위의 \"Face ID로 열기\"를 눌러 주세요."];
+}));
+el("open").addEventListener("click", () => run("Face ID로 열기", async () => {
+  const {secret} = await askFaceId();
+  const ok = await roundTrip(secret);
+  return [where + "에서 Face ID로 열기: " + (ok ? "됨" : "안 됨"), "확인 글자: " + await mark(secret), "새 창과 앱 안, 앱을 껐다 켠 뒤의 글자가 모두 같으면 성공이에요."];
+}));
+</script>
+</body>
+</html>
